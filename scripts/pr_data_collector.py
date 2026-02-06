@@ -21,9 +21,16 @@ import re
 import ssl
 import subprocess
 import sys
+import time
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
+
+
+def _elapsed(start):
+    """Return elapsed seconds since start."""
+    return f'{time.time() - start:.1f}s'
 
 
 # ---------------------------------------------------------------------------
@@ -161,11 +168,11 @@ def ensure_memory_bank():
 
 
 # ---------------------------------------------------------------------------
-# PR Data Fetching (Steps 2c-2f)
+# PR Metadata Fetching (Steps 2c-2e)
 # ---------------------------------------------------------------------------
 
-def fetch_pr_data(org, project, repo, pr_id, token, scratchpad):
-    """Fetch all PR data from API and save to scratchpad."""
+def fetch_pr_metadata(org, project, repo, pr_id, token, scratchpad):
+    """Fetch PR metadata from API (details, iterations, changes, threads). No file contents."""
     base = f'{org}/{project}/_apis/git/repositories/{repo}'
     results = {}
 
@@ -238,8 +245,27 @@ def fetch_pr_data(org, project, repo, pr_id, token, scratchpad):
     results['human_comment_count'] = len(human_comments)
     print(f'  Human comments: {len(human_comments)}')
 
-    # Step 2f: Fetch file contents
-    print('[2f] Fetching file contents...')
+    return results
+
+
+# ---------------------------------------------------------------------------
+# File Content Fetching (Step 2f)
+# ---------------------------------------------------------------------------
+
+SKIP_EXTENSIONS = ('.json', '.xml', '.config', '.csproj', '.sln', '.props', '.targets')
+
+
+def _should_skip_file(fpath):
+    """Check if a file should be skipped from content fetching."""
+    if fpath.endswith(SKIP_EXTENSIONS):
+        if 'appsettings' not in fpath.lower():
+            return True
+    return False
+
+
+def fetch_files_via_api(org, project, repo, results, token, scratchpad):
+    """Fetch file contents from ADO API (fallback when no local repo)."""
+    print('[2f] Fetching file contents from API...')
     is_completed = results['status'] == 'completed'
     version_type = 'commit' if is_completed else 'branch'
     version = results['source_commit'] if is_completed else results['source_branch']
@@ -252,13 +278,11 @@ def fetch_pr_data(org, project, repo, pr_id, token, scratchpad):
     fetched_files = []
     skipped_files = []
 
-    for cf in changed_files:
+    for cf in results.get('changed_files', []):
         fpath = cf['path']
-        # Skip binary/config files that aren't useful for review
-        if fpath.endswith(('.json', '.xml', '.config', '.csproj', '.sln', '.props', '.targets')):
-            if 'appsettings' not in fpath.lower():
-                skipped_files.append(fpath)
-                continue
+        if _should_skip_file(fpath):
+            skipped_files.append(fpath)
+            continue
 
         safe_name = fpath.replace('/', '_').lstrip('_') + '.txt'
         encoded_path = urllib.parse.quote(fpath, safe='/')
@@ -275,9 +299,105 @@ def fetch_pr_data(org, project, repo, pr_id, token, scratchpad):
             print(f'  FAIL: {fpath.split("/")[-1]} - {e}')
             skipped_files.append(fpath)
 
-    results['fetched_files'] = fetched_files
-    results['skipped_files'] = skipped_files
-    return results
+    return fetched_files, skipped_files
+
+
+def fetch_files_from_local_repo(repo_path, source_commit, changed_files, scratchpad, source_branch=None):
+    """Read file contents from local git repo using git show.
+
+    Returns (fetched_files, skipped_files) or None if source commit is unavailable.
+    """
+    t0 = time.time()
+    print('[2f] Reading file contents from local repo...')
+    files_dir = os.path.join(scratchpad, 'pr_files')
+    os.makedirs(files_dir, exist_ok=True)
+    fetched_files = []
+    skipped_files = []
+
+    # Smart fetch: check if commit exists locally BEFORE fetching
+    commit_available = False
+    if source_commit:
+        result = subprocess.run(
+            ['git', '-C', repo_path, 'cat-file', '-t', source_commit],
+            capture_output=True, text=True, timeout=5,
+        )
+        commit_available = result.returncode == 0
+
+    if commit_available:
+        print(f'  Source commit {source_commit[:8]} found locally, skipping fetch ({_elapsed(t0)})')
+    elif source_commit:
+        # Try targeted fetch of just the source branch (much faster than full fetch)
+        if source_branch:
+            print(f'  Fetching branch origin/{source_branch}...')
+            subprocess.run(
+                ['git', '-C', repo_path, 'fetch', 'origin', source_branch, '--quiet'],
+                capture_output=True, timeout=60,
+            )
+        else:
+            # Last resort: fetch all (slow on large repos)
+            print('  Fetching origin (full)...')
+            subprocess.run(
+                ['git', '-C', repo_path, 'fetch', 'origin', '--quiet'],
+                capture_output=True, timeout=120,
+            )
+
+        # Verify commit is now available
+        result = subprocess.run(
+            ['git', '-C', repo_path, 'cat-file', '-t', source_commit],
+            capture_output=True, text=True, timeout=5,
+        )
+        if result.returncode != 0:
+            print(f'  WARNING: Source commit {source_commit[:8]} not found after fetch, falling back to API ({_elapsed(t0)})')
+            return None  # Signal caller to fall back to API
+        print(f'  Commit available after targeted fetch ({_elapsed(t0)})')
+
+    for cf in changed_files:
+        fpath = cf['path']
+        if _should_skip_file(fpath):
+            skipped_files.append(fpath)
+            continue
+
+        safe_name = fpath.replace('/', '_').lstrip('_') + '.txt'
+        git_path = fpath.lstrip('/')  # git show expects no leading /
+
+        try:
+            if source_commit:
+                # Read file at the exact PR source commit
+                result = subprocess.run(
+                    ['git', '-C', repo_path, 'show', f'{source_commit}:{git_path}'],
+                    capture_output=True, timeout=10,
+                )
+                if result.returncode == 0:
+                    content = result.stdout
+                else:
+                    # File may have been deleted in this commit - try working tree
+                    full_path = os.path.join(repo_path, git_path)
+                    if os.path.exists(full_path):
+                        with open(full_path, 'rb') as f:
+                            content = f.read()
+                    else:
+                        skipped_files.append(fpath)
+                        continue
+            else:
+                # No source commit - read from working tree
+                full_path = os.path.join(repo_path, git_path)
+                if os.path.exists(full_path):
+                    with open(full_path, 'rb') as f:
+                        content = f.read()
+                else:
+                    skipped_files.append(fpath)
+                    continue
+
+            out_path = os.path.join(files_dir, safe_name)
+            with open(out_path, 'wb') as f:
+                f.write(content)
+            fetched_files.append({'path': fpath, 'local_file': safe_name, 'size': len(content)})
+            print(f'  OK {len(content):>6} bytes: {fpath.split("/")[-1]}')
+        except Exception as e:
+            print(f'  FAIL: {fpath.split("/")[-1]} - {e}')
+            skipped_files.append(fpath)
+
+    return fetched_files, skipped_files
 
 
 # ---------------------------------------------------------------------------
@@ -357,8 +477,33 @@ def git_cmd(repo_path, *args, timeout=30):
         return '', 1
 
 
+def _get_search_paths(changed_files):
+    """Extract scoped search directories from PR changed file paths.
+
+    Strategy: go up to the project-level directory (2nd path component under src/ or test/)
+    so we catch callers across the same project without searching the entire repo.
+    Example: /src/Microsoft.OutlookService.Copilot.EmailPersonalization/Services/Foo.cs
+             -> src/Microsoft.OutlookService.Copilot.EmailPersonalization
+    Falls back to the immediate parent dir if path is shallow.
+    """
+    search_dirs = set()
+    for cf in changed_files:
+        parts = cf['path'].strip('/').split('/')
+        # Find the project-level directory: src/{ProjectName} or test/{ProjectName}
+        if len(parts) >= 2 and parts[0].lower() in ('src', 'test'):
+            # Use first two components: src/ProjectName or test/ProjectName
+            search_dirs.add('/'.join(parts[:2]))
+        elif len(parts) >= 2:
+            # Not under src/ or test/ -- use parent dir
+            search_dirs.add('/'.join(parts[:-1]))
+        # else: root-level file, will be covered by other paths or skipped
+
+    return sorted(search_dirs) if search_dirs else []
+
+
 def gather_deep_context(repo_path, changed_files, target_branch, source_commit, scratchpad):
     """Gather deep local context from the repo. Returns context dict."""
+    t0 = time.time()
     context = {
         'repo_path': repo_path,
         'repo_state': {},
@@ -379,48 +524,59 @@ def gather_deep_context(repo_path, changed_files, target_branch, source_commit, 
     }
     print(f'  Branch: {branch_out}, Dirty: {context["repo_state"]["is_dirty"]}')
 
-    # Fetch origin quietly
-    print('[2h-i] Fetching origin...')
-    git_cmd(repo_path, 'fetch', 'origin', '--quiet', timeout=60)
-
-    # 2h-ii: Get local diff
-    print('[2h-ii] Getting local diff...')
+    # 2h-ii: Get diff stat only (full diff is expensive and not used by review agents)
+    print('[2h-ii] Getting diff stat...')
     if source_commit:
         diff_stat, rc = git_cmd(repo_path, 'diff', f'origin/{target_branch}...{source_commit}', '--stat')
         if rc == 0:
             context['diff_stat'] = diff_stat
-            diff_out, _ = git_cmd(repo_path, 'diff', f'origin/{target_branch}...{source_commit}', '--no-color')
-            diff_path = os.path.join(scratchpad, 'local_diff.txt')
-            with open(diff_path, 'w', encoding='utf-8', errors='replace') as f:
-                f.write(diff_out[:500000])  # Cap at 500KB
-            context['diff_file'] = 'local_diff.txt'
-            print(f'  Diff saved ({len(diff_out)} chars)')
+            print(f'  Diff stat retrieved ({_elapsed(t0)})')
         else:
-            print(f'  Diff failed (rc={rc}), falling back to API changes')
+            print(f'  Diff stat failed (rc={rc})')
 
-    # 2h-iii: Gather callers and usages
-    print('[2h-iii] Gathering callers...')
+    # 2h-iii: Gather callers and usages (PARALLELIZED, SCOPED to PR directories)
+    t_grep = time.time()
+    print('[2h-iii] Gathering callers (parallel, scoped)...')
     src_files = [f['path'] for f in changed_files if '/test/' not in f['path'].lower() and f['path'].endswith(('.cs', '.ts', '.js', '.py', '.go', '.java'))]
     symbols = extract_symbols(repo_path, src_files)
+
+    # Scope grep to only the project directories touched by this PR
+    search_paths = _get_search_paths(changed_files)
+    if search_paths:
+        print(f'  Search scope: {", ".join(search_paths)}')
+
+    # Run all git grep calls in parallel, scoped to PR directories
+    grep_results = {}
+    with ThreadPoolExecutor(max_workers=6) as executor:
+        futures = {}
+        for sym in symbols:
+            # git grep -n --max-count=5 -w <symbol> -- <path1> <path2> ...
+            cmd_args = ['grep', '-n', '--max-count=5', '-w', sym]
+            if search_paths:
+                cmd_args.append('--')
+                cmd_args.extend(search_paths)
+            futures[executor.submit(git_cmd, repo_path, *cmd_args)] = sym
+        for future in as_completed(futures):
+            sym = futures[future]
+            grep_results[sym] = future.result()
+
+    # Process results (respecting max_total cap)
     total_callers = 0
     max_total = 15
-
-    for symbol in symbols:
+    for symbol in symbols:  # iterate in original order
         if total_callers >= max_total:
             break
-        grep_out, rc = git_cmd(repo_path, 'grep', '-n', '--max-count=5', '-w', symbol)
+        grep_out, rc = grep_results.get(symbol, ('', 1))
         if rc == 0 and grep_out:
             matches = []
             for line in grep_out.split('\n')[:5]:
                 if total_callers >= max_total:
                     break
-                # Skip matches in the changed files themselves
                 parts = line.split(':', 2)
                 if len(parts) >= 3:
                     match_file = parts[0]
                     match_line = parts[1]
                     match_content = parts[2].strip()
-                    # Skip if it's in a changed file or test file
                     is_changed = any(match_file.replace('\\', '/').endswith(cf['path'].lstrip('/')) for cf in changed_files)
                     if not is_changed:
                         matches.append({
@@ -432,7 +588,7 @@ def gather_deep_context(repo_path, changed_files, target_branch, source_commit, 
             if matches:
                 context['callers'].append({'symbol': symbol, 'usages': matches})
 
-    print(f'  Found {total_callers} caller locations for {len(context["callers"])} symbols')
+    print(f'  Found {total_callers} caller locations for {len(context["callers"])} symbols ({_elapsed(t_grep)})')
 
     # 2h-iv: Gather interface/base class definitions
     print('[2h-iv] Gathering interfaces...')
@@ -458,8 +614,12 @@ def gather_deep_context(repo_path, changed_files, target_branch, source_commit, 
                     base_name = base.split('<')[0].strip()  # Remove generics
                     if not base_name or base_name in ('object', 'System.Object'):
                         continue
-                    # Search for definition
-                    grep_out, rc = git_cmd(repo_path, 'grep', '-rn', f'(interface|class|abstract class)\\s+{base_name}', '--max-count=2')
+                    # Search for definition (scoped to PR directories)
+                    iface_cmd = ['grep', '-rn', '-E', f'(interface|class|abstract class)\\s+{base_name}', '--max-count=2']
+                    if search_paths:
+                        iface_cmd.append('--')
+                        iface_cmd.extend(search_paths)
+                    grep_out, rc = git_cmd(repo_path, *iface_cmd)
                     if rc == 0 and grep_out:
                         for line in grep_out.split('\n')[:1]:
                             parts = line.split(':', 2)
@@ -680,6 +840,7 @@ def main():
     os.makedirs(args.scratchpad, exist_ok=True)
 
     # Step 1: Parse URL
+    t_start = time.time()
     print('=' * 60)
     print('MICY PR DATA COLLECTOR')
     print('=' * 60)
@@ -695,24 +856,53 @@ def main():
     print(f'  Config org: {config.get("organization", "?")}')
 
     # Step 2b: Get token
+    t_token = time.time()
     print('[2b] Getting Bearer token...')
     token = get_token()
-    print(f'  Token length: {len(token)}')
+    print(f'  Token length: {len(token)} ({_elapsed(t_token)})')
 
-    # Steps 2c-2f: Fetch all PR data
-    results = fetch_pr_data(parsed['org'], parsed['project'], parsed['repo'], parsed['pr_id'], token, args.scratchpad)
+    # Steps 2c-2e: Fetch PR metadata (details, iterations, changes, threads)
+    t_api = time.time()
+    results = fetch_pr_metadata(parsed['org'], parsed['project'], parsed['repo'], parsed['pr_id'], token, args.scratchpad)
+    print(f'  API metadata complete ({_elapsed(t_api)})')
 
-    # Step 2g: Detect local repo
+    # Step 2g: Detect local repo BEFORE file fetching (optimization)
     print('[2g] Detecting local repository match...')
     local_repo_path = detect_local_repo(parsed['repo'], args.local_repo_path)
 
+    # Step 2f: Fetch file contents (from local repo or API)
     if local_repo_path:
         print(f'  LOCAL_MATCH=true at {local_repo_path}')
         results['local_match'] = True
         results['local_repo_path'] = local_repo_path
         results['local_match_source'] = 'user-provided' if args.local_repo_path else 'auto-detect'
 
+        # Try reading files from local git repo (much faster than API)
+        t_files = time.time()
+        local_result = fetch_files_from_local_repo(
+            local_repo_path, results['source_commit'],
+            results['changed_files'], args.scratchpad,
+            source_branch=results['source_branch'],
+        )
+        if local_result is not None:
+            fetched_files, skipped_files = local_result
+            results['fetched_files'] = fetched_files
+            results['skipped_files'] = skipped_files
+            results['file_source'] = 'local'
+            print(f'  Local file read complete ({_elapsed(t_files)})')
+        else:
+            # Fallback to API if source commit not available locally
+            print('[2f] Falling back to API for file contents...')
+            fetched_files, skipped_files = fetch_files_via_api(
+                parsed['org'], parsed['project'], parsed['repo'],
+                results, token, args.scratchpad,
+            )
+            results['fetched_files'] = fetched_files
+            results['skipped_files'] = skipped_files
+            results['file_source'] = 'api-fallback'
+
         # Step 2h: Gather deep local context
+        t_ctx = time.time()
         print('[2h] Gathering deep local context...')
         context = gather_deep_context(
             local_repo_path,
@@ -721,6 +911,7 @@ def main():
             results['source_commit'],
             args.scratchpad,
         )
+        print(f'  Deep context complete ({_elapsed(t_ctx)})')
         results['local_context'] = {
             'callers_count': sum(len(c['usages']) for c in context.get('callers', [])),
             'interfaces_count': len(context.get('interfaces', [])),
@@ -738,6 +929,15 @@ def main():
         results['local_repo_path'] = None
         results['local_match_source'] = 'skipped' if not args.local_repo_path else 'no-match'
 
+        # Fetch files from API (no local repo available)
+        fetched_files, skipped_files = fetch_files_via_api(
+            parsed['org'], parsed['project'], parsed['repo'],
+            results, token, args.scratchpad,
+        )
+        results['fetched_files'] = fetched_files
+        results['skipped_files'] = skipped_files
+        results['file_source'] = 'api'
+
     # Ensure memory bank exists
     print('[mem] Checking memory bank...')
     mb_path = ensure_memory_bank()
@@ -753,7 +953,7 @@ def main():
     print('DATA COLLECTION COMPLETE')
     print('=' * 60)
     print(f'  Manifest: {manifest_path}')
-    print(f'  Files fetched: {len(results["fetched_files"])}')
+    print(f'  Files fetched: {len(results["fetched_files"])} (source: {results.get("file_source", "unknown")})')
     print(f'  Local match: {results["local_match"]}')
     if results['local_match']:
         lc = results.get('local_context', {})

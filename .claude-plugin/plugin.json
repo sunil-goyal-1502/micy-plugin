@@ -1,0 +1,19 @@
+{
+  "name": "micy",
+  "version": "1.0.0",
+  "description": "AI Engineer Micy - Multi-agent code review, bug fixing, task planning, and Azure DevOps integration for Claude Code",
+  "author": "sungoyal",
+  "homepage": "",
+  "license": "MIT",
+  "keywords": [
+    "code-review",
+    "azure-devops",
+    "security",
+    "sfi",
+    "multi-agent",
+    "testing"
+  ],
+  "engines": {
+    "claude-code": ">=1.0.0"
+  }
+}

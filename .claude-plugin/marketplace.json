@@ -1,0 +1,11 @@
+{
+  "name": "micy-marketplace",
+  "description": "Micy AI Engineer plugin marketplace",
+  "plugins": [
+    {
+      "name": "micy",
+      "description": "Multi-agent AI engineering assistant for code review, bug fixing, task planning, and Azure DevOps integration",
+      "source": "."
+    }
+  ]
+}
